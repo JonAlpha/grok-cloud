@@ -2,19 +2,31 @@
  * ---
  * name: analyze-waf
  * description: Fetch and analyze AWS WAF logs in parallel for anomalies, blocks, and attack patterns
- * phase: Fetch -- Deterministically retrieve and sanitize WAF samples without LLM execution
+ * phase: Fetch -- Deterministically retrieve and sanitize WAF S3 logs without LLM execution
  * phase: Analyze -- Parallel read-only specialist agents inspect structured IP, path-class, and rule data
  * phase: Report -- Synthesize structured findings and recommend WAF rule updates
  * ---
  */
-// Cursor: start 2027-01-01 03:16 EST
+// Cursor: start 2027-01-01 12:01 EST
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { unlinkSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { gunzipSync } from "node:zlib";
 
 const SANITIZED_PATH = "/tmp/waf_sanitized.json";
 const RAW_PATH = "/tmp/waf_sample.json";
 const MAX_PROMPT_SAMPLES = 100;
+const MAX_OBJECTS = 200;
+const MAX_RECORDS = 20000;
+const FOLDER_LOOKBACK_MS = 5 * 60 * 1000;
+const LATE_DELIVERY_MS = 60 * 60 * 1000;
+const AWS_MAX_BUFFER = 20 * 1024 * 1024;
+const BUCKET_RE = /^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/;
+const PREFIX_RE = /^[A-Za-z0-9._\-/]*$/;
+const WAF_KEY_RE =
+  /(?:^|\/)AWSLogs\/[^/]+\/WAFLogs\/([^/]+)\/([^/]+)\/(\d{4})\/(\d{2})\/(\d{2})\/(\d{2})\/(\d{2})\/[^/]+\.log\.gz$/;
 
 const ANALYSIS_SCHEMA = {
   type: "object",
@@ -79,14 +91,21 @@ export default async function analyzeWaf(args) {
 
   let sanitized;
   try {
-    const sampledData = fetchSampledRequests(startTime, endTime);
-    if (sampledData.webAclCount === 0) {
-      return `No WebACLs found in scope ${sampledData.scope}.`;
+    const fetched = fetchWafLogsFromS3(startTime, endTime);
+    if (fetched.objectCount === 0) {
+      return `No WAF log objects found in s3://${fetched.bucket} for the ${windowLabel}.`;
     }
-    sanitized = buildSanitizedDataset(sampledData.groups);
+    if (fetched.recordCount === 0) {
+      return `No WAF log records found in s3://${fetched.bucket} for the ${windowLabel}.`;
+    }
+    sanitized = buildSanitizedDataset(fetched.groups);
+    sanitized.objectCount = fetched.objectCount;
+    sanitized.recordCount = fetched.recordCount;
+    sanitized.truncated = fetched.truncated;
     writeFileSync(SANITIZED_PATH, JSON.stringify(sanitized, null, 2));
     removeRawDump();
   } catch (err) {
+    removeRawDump();
     return `Failed to fetch AWS WAF logs: ${sanitizeText(err.message, 240)}`;
   }
 
@@ -99,7 +118,7 @@ export default async function analyzeWaf(args) {
 
   const findings = await Promise.all(
     analysisAngles.map((angle, idx) =>
-      host
+      workflowHost()
         .agent(
           [
             "Analyze only the structured WAF dataset in the JSON block below.",
@@ -125,7 +144,7 @@ export default async function analyzeWaf(args) {
     .filter((finding) => finding.status === "completed")
     .map((finding) => sanitizeAnalysisFinding(finding.structured, finding.text));
 
-  const report = await host
+  const report = await workflowHost()
     .agent(
       [
         `Write a security incident report for the ${windowLabel}.`,
@@ -155,75 +174,163 @@ export default async function analyzeWaf(args) {
   );
 }
 
-export function fetchSampledRequests(startTime, endTime) {
-  const scope = process.env.WAF_SCOPE || "REGIONAL";
-  const webAclsRaw = execFileSync(
-    "aws",
-    ["wafv2", "list-web-acls", "--scope", scope, "--output", "json"],
-    { encoding: "utf-8" }
-  );
-  const webAcls = JSON.parse(webAclsRaw).WebACLs || [];
-  const groups = [];
+export function fetchWafLogsFromS3(startTime, endTime) {
+  const bucket = requireLogBucket();
+  const prefix = optionalLogPrefix();
+  const listed = listWafLogObjects(bucket, prefix);
+  const selected = selectLogObjects(listed, startTime, endTime);
+  const truncatedObjects = selected.length > MAX_OBJECTS;
+  const objects = truncatedObjects ? selected.slice(-MAX_OBJECTS) : selected;
 
-  for (const acl of webAcls) {
-    const aclDetailsRaw = execFileSync(
-      "aws",
-      [
-        "wafv2",
-        "get-web-acl",
-        "--name",
-        acl.Name,
-        "--scope",
-        scope,
-        "--id",
-        acl.Id,
-        "--output",
-        "json",
-      ],
-      { encoding: "utf-8" }
-    );
-    const rules = JSON.parse(aclDetailsRaw).WebACL?.Rules || [];
-
-    for (const rule of rules) {
-      const metricName = rule.VisibilityConfig?.MetricName;
-      if (!metricName) continue;
-
-      try {
-        const samplesRaw = execFileSync(
-          "aws",
-          [
-            "wafv2",
-            "get-sampled-requests",
-            "--web-acl-arn",
-            acl.ARN,
-            "--rule-metric-name",
-            metricName,
-            "--scope",
-            scope,
-            "--time-window",
-            `StartTime=${startTime.toISOString()},EndTime=${endTime.toISOString()}`,
-            "--max-items",
-            "500",
-            "--output",
-            "json",
-          ],
-          { encoding: "utf-8" }
-        );
-        const samples = JSON.parse(samplesRaw);
-        if (samples.SampledRequests?.length > 0) {
-          groups.push({
-            webAclName: acl.Name,
-            ruleName: rule.Name,
-            samples: samples.SampledRequests,
-          });
-        }
-      } catch {
-        // Skip rules without sampled metrics enabled
-      }
-    }
+  if (objects.length === 0) {
+    return {
+      bucket,
+      objectCount: 0,
+      recordCount: 0,
+      truncated: false,
+      groups: [],
+    };
   }
 
-  return { scope, webAclCount: webAcls.length, groups };
+  const downloadDir = mkdtempSync(join(tmpdir(), "waf-logs-"));
+  const groupsByKey = new Map();
+  let recordCount = 0;
+  let truncatedRecords = false;
+
+  try {
+    for (let index = 0; index < objects.length; index += 1) {
+      if (recordCount >= MAX_RECORDS) {
+        truncatedRecords = true;
+        break;
+      }
+
+      const object = objects[index];
+      const localPath = join(downloadDir, `${index}.log.gz`);
+      downloadObject(bucket, object.key, localPath);
+      const records = parseNdjson(gunzipLogFile(localPath));
+      unlinkSync(localPath);
+
+      for (const record of records) {
+        if (recordCount >= MAX_RECORDS) {
+          truncatedRecords = true;
+          break;
+        }
+        if (!recordInWindow(record, object.folderTime, startTime, endTime)) {
+          continue;
+        }
+
+        const mapped = mapWafLogRecord(record, object);
+        const groupKey = `${mapped.webAclName}\0${mapped.ruleName}`;
+        if (!groupsByKey.has(groupKey)) {
+          groupsByKey.set(groupKey, {
+            webAclName: mapped.webAclName,
+            ruleName: mapped.ruleName,
+            samples: [],
+          });
+        }
+        groupsByKey.get(groupKey).samples.push(mapped.sample);
+        recordCount += 1;
+      }
+    }
+  } finally {
+    rmSync(downloadDir, { recursive: true, force: true });
+    removeRawDump();
+  }
+
+  return {
+    bucket,
+    objectCount: objects.length,
+    recordCount,
+    truncated: truncatedObjects || truncatedRecords,
+    groups: [...groupsByKey.values()],
+  };
+}
+
+export function requireLogBucket() {
+  const bucket = String(process.env.WAF_LOG_BUCKET || "").trim();
+  if (!bucket) {
+    throw new Error("WAF_LOG_BUCKET is required");
+  }
+  if (!BUCKET_RE.test(bucket) || !bucket.startsWith("aws-waf-logs-")) {
+    throw new Error("WAF_LOG_BUCKET is invalid");
+  }
+  return bucket;
+}
+
+export function optionalLogPrefix() {
+  const raw = String(process.env.WAF_LOG_PREFIX || "").trim();
+  if (!raw) return "";
+  const prefix = raw.replace(/^\/+|\/+$/g, "");
+  if (!prefix) return "";
+  if (prefix.includes("..") || !PREFIX_RE.test(prefix)) {
+    throw new Error("WAF_LOG_PREFIX is invalid");
+  }
+  return prefix;
+}
+
+export function parseWafLogKey(key) {
+  const match = String(key || "").match(WAF_KEY_RE);
+  if (!match) return null;
+  const [, region, webAclName, year, month, day, hour, minute] = match;
+  const folderTime = new Date(
+    Date.UTC(Number(year), Number(month) - 1, Number(day), Number(hour), Number(minute))
+  );
+  if (Number.isNaN(folderTime.getTime())) return null;
+  return {
+    key,
+    region,
+    webAclName,
+    folderTime,
+  };
+}
+
+export function selectLogObjects(keys, startTime, endTime) {
+  const windowStart = startTime.getTime() - FOLDER_LOOKBACK_MS;
+  const windowEnd = endTime.getTime() + LATE_DELIVERY_MS;
+  return keys
+    .map((key) => parseWafLogKey(key))
+    .filter((entry) => {
+      if (!entry) return false;
+      const folderMs = entry.folderTime.getTime();
+      return folderMs >= windowStart && folderMs <= windowEnd;
+    })
+    .sort((a, b) => a.folderTime.getTime() - b.folderTime.getTime() || a.key.localeCompare(b.key));
+}
+
+export function parseNdjson(text) {
+  const records = [];
+  const lines = String(text ?? "").split(/\r?\n/);
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    records.push(JSON.parse(trimmed));
+  }
+  return records;
+}
+
+export function mapWafLogRecord(record, objectMeta = {}) {
+  const request = record?.httpRequest || {};
+  const uri = String(request.uri || "");
+  const args = String(request.args || "");
+  const timestampMs = Number(record?.timestamp);
+  const timestamp = Number.isFinite(timestampMs) ? new Date(timestampMs).toISOString() : record?.timestamp;
+  const webAclName = objectMeta.webAclName || webAclFromId(record?.webaclId);
+
+  return {
+    webAclName,
+    ruleName: record?.terminatingRuleId || "unknown",
+    sample: {
+      Action: record?.action,
+      Timestamp: timestamp,
+      Request: {
+        ClientIP: request.clientIp,
+        Country: request.country,
+        Method: request.httpMethod,
+        URI: args ? `${uri}?${args}` : uri,
+        Headers: mapHeaders(request.headers),
+      },
+    },
+  };
 }
 
 export function buildSanitizedDataset(groups) {
@@ -382,6 +489,89 @@ export function classifyUserAgent(value) {
   return "other";
 }
 
+export function parseHours(queryWindow) {
+  const match = String(queryWindow).match(/(\d+)\s*(hour|hr|day|d)/i);
+  if (!match) return 24;
+  const val = parseInt(match[1], 10);
+  if (!Number.isFinite(val) || val <= 0) return 24;
+  const hours = match[2].toLowerCase().startsWith("d") ? val * 24 : val;
+  return Math.min(hours, 168);
+}
+
+function workflowHost() {
+  if (typeof host !== "undefined") return host;
+  if (globalThis.host) return globalThis.host;
+  throw new Error("Workflow host is unavailable");
+}
+
+function listWafLogObjects(bucket, prefix) {
+  const listPrefix = prefix ? `${prefix}/AWSLogs/` : "AWSLogs/";
+  const keys = [];
+  let continuationToken;
+
+  do {
+    const args = [
+      "s3api",
+      "list-objects-v2",
+      "--bucket",
+      bucket,
+      "--prefix",
+      listPrefix,
+      "--output",
+      "json",
+    ];
+    if (continuationToken) {
+      args.push("--continuation-token", continuationToken);
+    }
+    const parsed = JSON.parse(runAws(args) || "{}");
+    for (const object of parsed.Contents || []) {
+      if (object?.Key) keys.push(object.Key);
+    }
+    continuationToken = parsed.IsTruncated ? parsed.NextContinuationToken : undefined;
+  } while (continuationToken);
+
+  return keys;
+}
+
+function downloadObject(bucket, key, destination) {
+  runAws(["s3api", "get-object", "--bucket", bucket, "--key", key, destination]);
+}
+
+function gunzipLogFile(path) {
+  return gunzipSync(readFileSync(path)).toString("utf8");
+}
+
+function recordInWindow(record, folderTime, startTime, endTime) {
+  const timestampMs = Number(record?.timestamp);
+  if (Number.isFinite(timestampMs)) {
+    return timestampMs >= startTime.getTime() && timestampMs <= endTime.getTime();
+  }
+  const folderMs = folderTime.getTime();
+  return folderMs >= startTime.getTime() && folderMs <= endTime.getTime() + LATE_DELIVERY_MS;
+}
+
+function mapHeaders(headers) {
+  if (!Array.isArray(headers)) return [];
+  return headers.map((header) => ({
+    Name: header?.name ?? header?.Name ?? "",
+    Value: header?.value ?? header?.Value ?? "",
+  }));
+}
+
+function webAclFromId(webaclId) {
+  const text = String(webaclId || "");
+  const match = text.match(/:webacl\/([^/]+)\//i);
+  if (match) return match[1];
+  return text.split("/").filter(Boolean).pop() || "unknown";
+}
+
+function runAws(args) {
+  return execFileSync("aws", args, {
+    encoding: "utf-8",
+    maxBuffer: AWS_MAX_BUFFER,
+  });
+}
+
 function headerValue(headers, name) {
   const match = headers.find((header) => String(header?.Name || "").toLowerCase() === name);
   return match?.Value || "";
@@ -483,14 +673,5 @@ function formatFallbackReport(windowLabel, sanitized, findings) {
     },
     sanitized
   );
-}
-
-export function parseHours(queryWindow) {
-  const match = String(queryWindow).match(/(\d+)\s*(hour|hr|day|d)/i);
-  if (!match) return 24;
-  const val = parseInt(match[1], 10);
-  if (!Number.isFinite(val) || val <= 0) return 24;
-  const hours = match[2].toLowerCase().startsWith("d") ? val * 24 : val;
-  return Math.min(hours, 168);
 }
 // Cursor: end
