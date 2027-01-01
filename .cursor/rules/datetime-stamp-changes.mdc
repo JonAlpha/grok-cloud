@@ -1,0 +1,33 @@
+---
+description: Add a datetime stamp at the start of each generated or modified code block
+alwaysApply: true
+---
+
+# Datetime stamp on changes
+
+When generating or modifying code, wrap the change in the existing Cursor markers and put a datetime stamp on the opening marker.
+
+- Stamp format: `YYYY-MM-DD HH:MM TZ` in America/New_York (example: `2026-12-31 22:36 EST`).
+- Use the current time at the moment the change is written.
+- Keep the stamp on the `Cursor: start` line so it sits at the beginning of the changed block.
+- Use the comment syntax for the file being edited.
+
+## Example
+
+```php
+// Cursor: start 2026-12-31 22:36 EST
+
+...generated code...
+
+// Cursor: end
+```
+
+For hash-comment files, use the same pattern:
+
+```python
+# Cursor: start 2026-12-31 22:36 EST
+
+...generated code...
+
+# Cursor: end
+```
