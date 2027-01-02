@@ -1,4 +1,4 @@
-// Cursor: start 2027-01-02 00:32 EST
+// Cursor: start 2027-01-02 00:43 EST
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -19,6 +19,7 @@ describe("analyze-waf workflow runtime constraints", () => {
     assert.equal(source.includes("require("), false);
     assert.equal(source.includes("node scripts/fetch-waf-logs.mjs"), false);
     assert.match(source, /python3 scripts\/fetch-waf-logs\.py --hours /);
+    assert.match(source, /inherits WAF_LOG_BUCKET/);
   });
 
   it("orchestrates fetch, analysis, and report through host.agent", async () => {
