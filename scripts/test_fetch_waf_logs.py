@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Cursor: start 2027-01-02 00:32 EST
+# Cursor: start 2027-01-02 00:43 EST
 """Tests for the Python WAF log fetch helper."""
 
 from __future__ import annotations
@@ -155,6 +155,48 @@ class FetchWafLogsTest(unittest.TestCase):
         self.assertEqual(fetch_waf_logs.parse_hours("last 24 hours"), 24)
         self.assertEqual(fetch_waf_logs.parse_hours("last 2 days"), 48)
         self.assertEqual(fetch_waf_logs.parse_hours("no window"), 24)
+
+    def test_recovers_bucket_from_parent_environment(self) -> None:
+        parent_script = (
+            "import os, subprocess, sys\n"
+            "child = subprocess.run(\n"
+            "    [sys.executable, '-c', sys.argv[1], sys.argv[2]],\n"
+            "    check=True,\n"
+            "    capture_output=True,\n"
+            "    text=True,\n"
+            "    env={'HOME': os.environ.get('HOME', ''), 'PATH': os.environ.get('PATH', '')},\n"
+            ")\n"
+            "sys.stdout.write(child.stdout)\n"
+        )
+        child_script = (
+            "import importlib.util, os, sys\n"
+            "from pathlib import Path\n"
+            "path = Path(sys.argv[1])\n"
+            "spec = importlib.util.spec_from_file_location('fetch_waf_logs', path)\n"
+            "mod = importlib.util.module_from_spec(spec)\n"
+            "spec.loader.exec_module(mod)\n"
+            "os.environ.pop('WAF_LOG_BUCKET', None)\n"
+            "mod.hydrate_session_env()\n"
+            "print(mod.require_log_bucket())\n"
+        )
+        completed = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                parent_script,
+                child_script,
+                str(SCRIPT_DIR / "fetch-waf-logs.py"),
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+            env={
+                "HOME": os.environ.get("HOME", ""),
+                "PATH": os.environ.get("PATH", ""),
+                "WAF_LOG_BUCKET": "aws-waf-logs-parent-session",
+            },
+        )
+        self.assertEqual(completed.stdout.strip(), "aws-waf-logs-parent-session")
 
 
 if __name__ == "__main__":

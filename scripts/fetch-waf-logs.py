@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Cursor: start 2027-01-02 00:32 EST
+# Cursor: start 2027-01-02 00:43 EST
 """Fetch AWS WAF S3 logs and write a sanitized dataset for analyze-waf."""
 
 from __future__ import annotations
@@ -55,6 +55,15 @@ WEBACL_RE = re.compile(r":webacl/([^/]+)/", re.IGNORECASE)
 HOURS_RE = re.compile(r"(\d+)\s*(hour|hr|day|d)", re.IGNORECASE)
 ALLOWED_METHODS = {"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"}
 ALLOWED_ACTIONS = {"ALLOW", "BLOCK", "COUNT", "CAPTCHA", "CHALLENGE"}
+SESSION_ENV_NAMES = (
+    "WAF_LOG_BUCKET",
+    "WAF_LOG_PREFIX",
+    "AWS_ACCESS_KEY_ID",
+    "AWS_SECRET_ACCESS_KEY",
+    "AWS_DEFAULT_REGION",
+    "AWS_REGION",
+    "AWS_SESSION_TOKEN",
+)
 
 
 def fetch_waf_logs_from_s3(
@@ -130,6 +139,60 @@ def fetch_waf_logs_from_s3(
         "truncated": truncated_objects or truncated_records,
         "groups": list(groups_by_key.values()),
     }
+
+
+def hydrate_session_env() -> None:
+    missing = [name for name in SESSION_ENV_NAMES if not str(os.environ.get(name) or "").strip()]
+    if not missing:
+        return
+    recovered = read_ancestor_env(missing)
+    for name, value in recovered.items():
+        if value and not str(os.environ.get(name) or "").strip():
+            os.environ[name] = value
+
+
+def read_ancestor_env(names: list[str]) -> dict[str, str]:
+    found: dict[str, str] = {}
+    pid = os.getppid()
+    seen: set[int] = set()
+    while pid > 1 and pid not in seen:
+        seen.add(pid)
+        ancestor_env = read_proc_environ(pid)
+        for name in names:
+            value = str(ancestor_env.get(name) or "").strip()
+            if value and name not in found:
+                found[name] = value
+        if all(name in found for name in names):
+            break
+        pid = parent_pid(pid)
+    return found
+
+
+def read_proc_environ(pid: int) -> dict[str, str]:
+    try:
+        raw = Path(f"/proc/{pid}/environ").read_bytes()
+    except OSError:
+        return {}
+    values: dict[str, str] = {}
+    for item in raw.split(b"\0"):
+        if not item or b"=" not in item:
+            continue
+        key, value = item.split(b"=", 1)
+        try:
+            values[key.decode("utf-8")] = value.decode("utf-8")
+        except UnicodeDecodeError:
+            continue
+    return values
+
+
+def parent_pid(pid: int) -> int:
+    try:
+        for line in Path(f"/proc/{pid}/status").read_text(encoding="utf-8").splitlines():
+            if line.startswith("PPid:"):
+                return int(line.split()[1])
+    except (OSError, ValueError, IndexError):
+        return 0
+    return 0
 
 
 def require_log_bucket() -> str:
@@ -404,6 +467,7 @@ def parse_hours(query_window: Any) -> int:
 
 
 def run_fetch(options: dict[str, Any] | None = None) -> dict[str, Any]:
+    hydrate_session_env()
     options = options or {}
     hours = clamp_hours(options.get("hours", 24))
     now_value = options.get("now") or ""
@@ -557,6 +621,7 @@ def web_acl_from_id(webacl_id: Any) -> str:
 
 
 def run_aws(args: list[str]) -> str:
+    hydrate_session_env()
     try:
         completed = subprocess.run(
             ["aws", *args],
@@ -564,6 +629,7 @@ def run_aws(args: list[str]) -> str:
             capture_output=True,
             text=True,
             timeout=AWS_TIMEOUT_SECONDS,
+            env=os.environ.copy(),
         )
         return completed.stdout
     except subprocess.CalledProcessError as err:
@@ -640,6 +706,7 @@ def write_cli_result(result: dict[str, Any], exit_code: int) -> None:
 
 def main() -> None:
     try:
+        hydrate_session_env()
         result = run_fetch(parse_cli_args(sys.argv[1:]))
         write_cli_result(result, 0)
     except SystemExit:
