@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Cursor: start 2027-01-02 00:43 EST
+# Cursor: start 2027-01-02 00:53 EST
 """Tests for the Python WAF log fetch helper."""
 
 from __future__ import annotations
@@ -32,14 +32,37 @@ LOG_KEY = "AWSLogs/123456789012/WAFLogs/us-east-1/demo-acl/2027/01/02/04/30/exam
 class FetchWafLogsTest(unittest.TestCase):
     def test_rejects_missing_or_invalid_bucket(self) -> None:
         previous = os.environ.get("WAF_LOG_BUCKET")
+        original_config = fetch_waf_logs.CONFIG_PATH
+        original_ancestors = fetch_waf_logs.read_ancestor_env
         try:
             os.environ.pop("WAF_LOG_BUCKET", None)
+            fetch_waf_logs.read_ancestor_env = lambda names: {}
+            fetch_waf_logs.CONFIG_PATH = Path("/tmp/missing-analyze-waf.json")
             with self.assertRaisesRegex(ValueError, "required"):
                 fetch_waf_logs.require_log_bucket()
             os.environ["WAF_LOG_BUCKET"] = "not-a-waf-bucket"
             with self.assertRaisesRegex(ValueError, "invalid"):
                 fetch_waf_logs.require_log_bucket()
         finally:
+            fetch_waf_logs.CONFIG_PATH = original_config
+            fetch_waf_logs.read_ancestor_env = original_ancestors
+            if previous is None:
+                os.environ.pop("WAF_LOG_BUCKET", None)
+            else:
+                os.environ["WAF_LOG_BUCKET"] = previous
+
+    def test_reads_bucket_from_repo_config_when_environment_is_missing(self) -> None:
+        previous = os.environ.get("WAF_LOG_BUCKET")
+        original_ancestors = fetch_waf_logs.read_ancestor_env
+        try:
+            os.environ.pop("WAF_LOG_BUCKET", None)
+            fetch_waf_logs.read_ancestor_env = lambda names: {}
+            self.assertEqual(
+                fetch_waf_logs.require_log_bucket(),
+                "aws-waf-logs-captcha-test-rcm",
+            )
+        finally:
+            fetch_waf_logs.read_ancestor_env = original_ancestors
             if previous is None:
                 os.environ.pop("WAF_LOG_BUCKET", None)
             else:

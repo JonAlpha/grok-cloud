@@ -8,7 +8,7 @@
  * phase: Report -- Synthesize structured findings and recommend WAF rule updates
  * ---
  */
-// Cursor: start 2027-01-02 00:43 EST
+// Cursor: start 2027-01-02 00:53 EST
 const MAX_PROMPT_SAMPLES = 100;
 const SANITIZED_PATH = "/tmp/waf_sanitized.json";
 const FETCH_COMMAND_PREFIX = "python3 scripts/fetch-waf-logs.py --hours ";
@@ -99,7 +99,7 @@ export default async function analyzeWaf(args) {
       [
         "Fetch and sanitize AWS WAF logs by running exactly this command from the repository root:",
         `${FETCH_COMMAND_PREFIX}${hours}`,
-        "Run that command in the current session shell so it inherits WAF_LOG_BUCKET and the AWS credentials. Do not clear or replace the environment, and do not treat a redacted value as unset.",
+        "Run that command in the current session shell. The helper reads WAF_LOG_BUCKET from the session environment or from .grok/analyze-waf.json. Do not clear the environment, and do not stop just because WAF_LOG_BUCKET looks unset.",
         "Do not change the command, do not run aws yourself, and do not open raw WAF log objects or /tmp/waf-logs-* files.",
         "The command prints one JSON status object to stdout. Copy only ok, message, bucket, objectCount, recordCount, and truncated.",
         "Do not read or return /tmp/waf_sanitized.json, sample records, request URIs, headers, query strings, or credentials.",

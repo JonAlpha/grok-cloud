@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Cursor: start 2027-01-02 00:43 EST
+# Cursor: start 2027-01-02 00:53 EST
 """Fetch AWS WAF S3 logs and write a sanitized dataset for analyze-waf."""
 
 from __future__ import annotations
@@ -19,6 +19,7 @@ from typing import Any
 
 SANITIZED_PATH = Path("/tmp/waf_sanitized.json")
 RAW_PATH = Path("/tmp/waf_sample.json")
+CONFIG_PATH = Path(__file__).resolve().parent.parent / ".grok" / "analyze-waf.json"
 MAX_PROMPT_SAMPLES = 100
 MAX_OBJECTS = 200
 MAX_RECORDS = 20000
@@ -70,9 +71,10 @@ def fetch_waf_logs_from_s3(
     start_time: datetime,
     end_time: datetime,
     fixture_dir: str = "",
+    bucket: str = "",
 ) -> dict[str, Any]:
     fixture_path = Path(fixture_dir).resolve() if fixture_dir else None
-    bucket = "fixture" if fixture_path else require_log_bucket()
+    bucket = "fixture" if fixture_path else resolve_log_bucket(bucket)
     prefix = "" if fixture_path else optional_log_prefix()
     listed = list_fixture_objects(fixture_path) if fixture_path else list_waf_log_objects(bucket, prefix)
     selected = select_log_objects([entry["key"] for entry in listed], start_time, end_time)
@@ -195,13 +197,36 @@ def parent_pid(pid: int) -> int:
     return 0
 
 
-def require_log_bucket() -> str:
-    bucket = str(os.environ.get("WAF_LOG_BUCKET") or "").strip()
-    if not bucket:
-        raise ValueError("WAF_LOG_BUCKET is required")
+def read_bucket_config() -> str:
+    try:
+        payload = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return ""
+    if not isinstance(payload, dict):
+        return ""
+    return str(payload.get("bucket") or "").strip()
+
+
+def resolve_log_bucket(cli_bucket: str = "") -> str:
+    hydrate_session_env()
+    for candidate in (
+        str(cli_bucket or "").strip(),
+        str(os.environ.get("WAF_LOG_BUCKET") or "").strip(),
+        read_bucket_config(),
+    ):
+        if candidate:
+            return validate_log_bucket(candidate)
+    raise ValueError("WAF_LOG_BUCKET is required")
+
+
+def validate_log_bucket(bucket: str) -> str:
     if not BUCKET_RE.match(bucket) or not bucket.startswith("aws-waf-logs-"):
         raise ValueError("WAF_LOG_BUCKET is invalid")
     return bucket
+
+
+def require_log_bucket() -> str:
+    return resolve_log_bucket()
 
 
 def optional_log_prefix() -> str:
@@ -482,6 +507,7 @@ def run_fetch(options: dict[str, Any] | None = None) -> dict[str, Any]:
         start_time,
         end_time,
         fixture_dir=str(options.get("fixtureDir") or ""),
+        bucket=str(options.get("bucket") or ""),
     )
     sanitized = build_sanitized_dataset(fetched["groups"])
     sanitized["objectCount"] = fetched["objectCount"]
@@ -516,7 +542,7 @@ def clamp_hours(value: Any) -> int:
 
 
 def parse_cli_args(argv: list[str]) -> dict[str, Any]:
-    options = {"hours": 24, "fixtureDir": "", "now": ""}
+    options = {"hours": 24, "fixtureDir": "", "now": "", "bucket": ""}
     index = 0
     while index < len(argv):
         arg = argv[index]
@@ -528,6 +554,9 @@ def parse_cli_args(argv: list[str]) -> dict[str, Any]:
             index += 1
         elif arg == "--now" and index + 1 < len(argv):
             options["now"] = argv[index + 1] or ""
+            index += 1
+        elif arg == "--bucket" and index + 1 < len(argv):
+            options["bucket"] = argv[index + 1] or ""
             index += 1
         index += 1
     return options
