@@ -1,4 +1,6 @@
 {
-  "baseInstall": "sudo apt-get update && sudo apt-get install -y awscli jq",
+  // Cursor: start 2027-01-01 23:11 EST
+  "baseInstall": "cd /tmp && sudo apt-get update && sudo apt-get install -y less && curl -fsSL \"https://awscli.amazonaws.com/awscli-exe-linux-x86_64-2.44.11.zip\" -o awscliv2.zip && unzip -q awscliv2.zip && sudo ./aws/install && rm -rf aws awscliv2.zip && aws --version && jq --version",
   "install": "echo 'Cloud environment ready for AWS WAF analysis'"
+  // Cursor: end
 }
