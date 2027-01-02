@@ -3,15 +3,15 @@
  * name: analyze-waf
  * description: Fetch and analyze AWS WAF logs in parallel for anomalies, blocks, and attack patterns
  * when_to_use: Use when reviewing recent AWS WAF S3 logs for blocks, floods, and rule updates
- * phase: Fetch -- Run the Node helper that retrieves and sanitizes WAF S3 logs
+ * phase: Fetch -- Run the Python helper that retrieves and sanitizes WAF S3 logs
  * phase: Analyze -- Parallel read-only specialist agents inspect structured IP, path-class, and rule data
  * phase: Report -- Synthesize structured findings and recommend WAF rule updates
  * ---
  */
-// Cursor: start 2027-01-02 00:08 EST
+// Cursor: start 2027-01-02 00:32 EST
 const MAX_PROMPT_SAMPLES = 100;
 const SANITIZED_PATH = "/tmp/waf_sanitized.json";
-const FETCH_COMMAND_PREFIX = "node scripts/fetch-waf-logs.mjs --hours ";
+const FETCH_COMMAND_PREFIX = "python3 scripts/fetch-waf-logs.py --hours ";
 const PATH_CLASSES = ["traversal", "admin", "auth", "api", "static", "root", "other"];
 const SIGNATURES = ["sqli", "xss", "path_traversal", "scanner"];
 const USER_AGENT_CLASSES = ["missing", "bot", "scripted", "browser", "other"];

@@ -1,151 +1,12 @@
-// Cursor: start 2027-01-02 00:08 EST
+// Cursor: start 2027-01-02 00:32 EST
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { gzipSync } from "node:zlib";
-import {
-  buildSanitizedDataset,
-  hashPath,
-  parseHours,
-  parseWafLogKey,
-  requireLogBucket,
-  runFetch,
-  sanitizePath,
-  selectLogObjects,
-} from "./fetch-waf-logs.mjs";
 
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
 const workflowPath = join(repoRoot, ".grok/workflows/analyze-waf.js");
-const NOW = "2027-01-02T05:00:00.000Z";
-const LOG_KEY =
-  "AWSLogs/123456789012/WAFLogs/us-east-1/demo-acl/2027/01/02/04/30/example.log.gz";
-
-describe("fetch-waf-logs helper", () => {
-  it("rejects a missing or invalid WAF_LOG_BUCKET", () => {
-    const previous = process.env.WAF_LOG_BUCKET;
-    try {
-      delete process.env.WAF_LOG_BUCKET;
-      assert.throws(() => requireLogBucket(), /required/);
-      process.env.WAF_LOG_BUCKET = "not-a-waf-bucket";
-      assert.throws(() => requireLogBucket(), /invalid/);
-    } finally {
-      if (previous === undefined) delete process.env.WAF_LOG_BUCKET;
-      else process.env.WAF_LOG_BUCKET = previous;
-    }
-  });
-
-  it("parses WAF log keys and keeps objects inside the lookback window", () => {
-    const parsed = parseWafLogKey(LOG_KEY);
-    assert.equal(parsed.webAclName, "demo-acl");
-    assert.equal(parsed.folderTime.toISOString(), "2027-01-02T04:30:00.000Z");
-
-    const selected = selectLogObjects(
-      [LOG_KEY, "AWSLogs/123/WAFLogs/us-east-1/demo-acl/2026/12/01/00/00/old.log.gz", "notes.txt"],
-      new Date("2027-01-02T04:00:00.000Z"),
-      new Date("2027-01-02T05:00:00.000Z")
-    );
-    assert.deepEqual(
-      selected.map((entry) => entry.key),
-      [LOG_KEY]
-    );
-  });
-
-  it("sanitizes query secrets and raw paths out of the dataset", () => {
-    const path = sanitizePath("/login?token=supersecret&union select 1");
-    const dataset = buildSanitizedDataset([
-      {
-        webAclName: "demo-acl",
-        ruleName: "block-sqli",
-        samples: [
-          {
-            Action: "BLOCK",
-            Timestamp: "2027-01-02T04:45:00.000Z",
-            Request: {
-              ClientIP: "203.0.113.10",
-              Country: "US",
-              Method: "POST",
-              URI: "/login?token=supersecret&q=union select password from users",
-              Headers: [{ Name: "User-Agent", Value: "curl/8.0" }],
-            },
-          },
-        ],
-      },
-    ]);
-
-    const serialized = JSON.stringify(dataset);
-    assert.equal(path, "/login");
-    assert.equal(dataset.sampleCount, 1);
-    assert.equal(dataset.samples[0].pathId, hashPath("/login"));
-    assert.equal(dataset.samples[0].pathClass, "auth");
-    assert.deepEqual(dataset.samples[0].signatures, ["sqli"]);
-    assert.equal(dataset.samples[0].userAgentClass, "scripted");
-    assert.equal(serialized.includes("supersecret"), false);
-    assert.equal(serialized.includes("/login"), false);
-    assert.equal(serialized.includes("union select"), false);
-  });
-
-  it("fetches fixture logs and writes only sanitized output", () => {
-    const fixtureDir = mkdtempSync(join(tmpdir(), "waf-fixture-"));
-    const logPath = join(fixtureDir, LOG_KEY);
-    mkdirSync(dirname(logPath), { recursive: true });
-    const record = {
-      timestamp: Date.parse("2027-01-02T04:45:00.000Z"),
-      action: "BLOCK",
-      terminatingRuleId: "block-sqli",
-      httpRequest: {
-        clientIp: "203.0.113.10",
-        country: "US",
-        httpMethod: "GET",
-        uri: "/search",
-        args: "q=union select 1&token=supersecret",
-        headers: [{ name: "user-agent", value: "Mozilla/5.0" }],
-      },
-    };
-    writeFileSync(logPath, gzipSync(`${JSON.stringify(record)}\n`));
-
-    const result = runFetch({ hours: 24, fixtureDir, now: NOW });
-    const written = JSON.parse(readFileSync("/tmp/waf_sanitized.json", "utf8"));
-    const serialized = JSON.stringify(result);
-
-    assert.equal(result.ok, true);
-    assert.equal(result.objectCount, 1);
-    assert.equal(result.recordCount, 1);
-    assert.equal(written.samples[0].ip, "203.0.113.10");
-    assert.equal(serialized.includes("supersecret"), false);
-    assert.equal(serialized.includes("/search"), false);
-    assert.equal(JSON.stringify(written).includes("token="), false);
-
-    const cliOutput = execFileSync(
-      process.execPath,
-      [
-        join(repoRoot, "scripts/fetch-waf-logs.mjs"),
-        "--hours",
-        "24",
-        "--fixture-dir",
-        fixtureDir,
-        "--now",
-        NOW,
-      ],
-      { encoding: "utf8" }
-    );
-    const cliStatus = JSON.parse(cliOutput);
-    assert.equal(cliStatus.ok, true);
-    assert.equal(cliStatus.recordCount, 1);
-    assert.equal("sanitized" in cliStatus, false);
-    assert.equal(cliOutput.includes("203.0.113.10"), false);
-    assert.equal(cliOutput.includes("supersecret"), false);
-  });
-
-  it("parses hour windows the same way the workflow does", () => {
-    assert.equal(parseHours("last 24 hours"), 24);
-    assert.equal(parseHours("last 2 days"), 48);
-    assert.equal(parseHours("no window"), 24);
-  });
-});
 
 describe("analyze-waf workflow runtime constraints", () => {
   it("keeps the workflow free of Node built-in imports", () => {
@@ -156,6 +17,8 @@ describe("analyze-waf workflow runtime constraints", () => {
     assert.equal(source.includes("child_process"), false);
     assert.equal(source.includes("process.env"), false);
     assert.equal(source.includes("require("), false);
+    assert.equal(source.includes("node scripts/fetch-waf-logs.mjs"), false);
+    assert.match(source, /python3 scripts\/fetch-waf-logs\.py --hours /);
   });
 
   it("orchestrates fetch, analysis, and report through host.agent", async () => {
@@ -249,7 +112,7 @@ describe("analyze-waf workflow runtime constraints", () => {
     assert.equal(calls.length, 6);
     assert.equal(calls[0].options.label, "Fetch/logs");
     assert.equal(calls[0].options.readonly, undefined);
-    assert.match(calls[0].prompt, /node scripts\/fetch-waf-logs\.mjs --hours 24/);
+    assert.match(calls[0].prompt, /python3 scripts\/fetch-waf-logs\.py --hours 24/);
     assert.equal(calls[1].options.label, "Fetch/load-sanitized");
     assert.equal(calls[1].options.readonly, true);
     assert.equal(calls[2].options.readonly, true);
