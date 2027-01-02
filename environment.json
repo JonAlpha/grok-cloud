@@ -1,4 +1,0 @@
-{
-  "baseInstall": "sudo apt-get update && sudo apt-get install -y awscli jq",
-  "install": "echo 'Cloud environment ready for AWS WAF analysis'"
-}
