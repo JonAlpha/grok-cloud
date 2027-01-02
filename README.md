@@ -1,6 +1,6 @@
 # grok-cloud
 
-<!-- Cursor: start 2027-01-02 00:01 EST -->
+<!-- Cursor: start 2027-01-02 00:08 EST -->
 ## analyze-waf
 
 Start the workflow from a Grok agent session on this repository:
@@ -17,5 +17,5 @@ The Fetch agent asks to run:
 node scripts/fetch-waf-logs.mjs --hours 24
 ```
 
-Approve that command so analysis can continue on the sanitized dataset.
+Approve that command so analysis can continue. The helper writes the sanitized dataset to `/tmp/waf_sanitized.json` and prints only status fields. A read-only agent then loads that file for analysis.
 <!-- Cursor: end -->

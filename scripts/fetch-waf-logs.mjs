@@ -1,8 +1,9 @@
 #!/usr/bin/env node
-// Cursor: start 2027-01-02 00:02 EST
+// Cursor: start 2027-01-02 00:08 EST
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
+  chmodSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
@@ -391,7 +392,8 @@ export function runFetch(options = {}) {
   };
 
   if (fetched.recordCount > 0) {
-    writeFileSync(SANITIZED_PATH, JSON.stringify(sanitized, null, 2));
+    writeFileSync(SANITIZED_PATH, JSON.stringify(sanitized, null, 2), { mode: 0o600 });
+    chmodSync(SANITIZED_PATH, 0o600);
   }
   removeRawDump();
   return result;
@@ -550,7 +552,16 @@ function removeSanitizedDump() {
 }
 
 function writeCliResult(result, exitCode) {
-  process.stdout.write(`${JSON.stringify(result)}\n`);
+  process.stdout.write(
+    `${JSON.stringify({
+      ok: Boolean(result?.ok),
+      message: sanitizeText(result?.message || "", 240),
+      bucket: result?.bucket || "",
+      objectCount: Number(result?.objectCount) || 0,
+      recordCount: Number(result?.recordCount) || 0,
+      truncated: Boolean(result?.truncated),
+    })}\n`
+  );
   process.exitCode = exitCode;
 }
 
